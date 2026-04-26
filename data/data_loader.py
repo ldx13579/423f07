@@ -552,3 +552,307 @@ class TimeWindowSampler:
         logger.info(f"时间分割点样本准备完成: {len(user_ids)} 个用户, {len(historical_df)} 条行为记录")
         
         return historical_df, user_ids, labels
+    
+    def split_time_splits_ordered(self, 
+                                   time_splits: List[Dict],
+                                   train_ratio: float = None,
+                                   val_ratio: float = None,
+                                   test_ratio: float = None,
+                                   gap_days: int = None) -> Tuple[List[Dict], List[Dict], List[Dict]]:
+        """
+        按时间顺序划分时间分割点（严格杜绝未来信息泄露）
+        
+        训练集时间 < 验证集时间 < 测试集时间
+        各数据集之间有间隔天数
+        
+        参数:
+            time_splits: 时间分割点列表
+            train_ratio: 训练集比例
+            val_ratio: 验证集比例
+            test_ratio: 测试集比例
+            gap_days: 间隔天数
+        
+        返回:
+            (训练时间分割点列表, 验证时间分割点列表, 测试时间分割点列表)
+        """
+        if not time_splits:
+            return [], [], []
+        
+        # 使用配置参数
+        if train_ratio is None:
+            train_ratio = config.TIME_SPLIT_PARAMS.get('train_ratio', 0.6)
+        if val_ratio is None:
+            val_ratio = config.TIME_SPLIT_PARAMS.get('val_ratio', 0.2)
+        if test_ratio is None:
+            test_ratio = config.TIME_SPLIT_PARAMS.get('test_ratio', 0.2)
+        if gap_days is None:
+            gap_days = config.TIME_SPLIT_PARAMS.get('gap_days', 1)
+        
+        # 按时间排序（按prediction_start）
+        sorted_splits = sorted(time_splits, key=lambda x: x['prediction_start'])
+        n_splits = len(sorted_splits)
+        
+        # 计算划分点
+        train_end_idx = int(n_splits * train_ratio)
+        val_end_idx = train_end_idx + int(n_splits * val_ratio)
+        
+        # 确保有足够的间隔
+        # 调整索引以确保间隔
+        train_end_idx = max(0, train_end_idx - gap_days)
+        val_start_idx = train_end_idx + gap_days
+        val_end_idx = min(n_splits - gap_days, val_end_idx)
+        test_start_idx = val_end_idx + gap_days
+        
+        # 划分
+        train_splits = sorted_splits[:train_end_idx]
+        val_splits = sorted_splits[val_start_idx:val_end_idx]
+        test_splits = sorted_splits[test_start_idx:]
+        
+        # 验证时间顺序
+        self._validate_time_order(train_splits, val_splits, test_splits, gap_days)
+        
+        logger.info(f"时间顺序划分结果:")
+        logger.info(f"  训练集: {len(train_splits)} 个时间窗口")
+        if train_splits:
+            logger.info(f"    时间范围: {train_splits[0]['prediction_start']} ~ {train_splits[-1]['prediction_end']}")
+        
+        logger.info(f"  验证集: {len(val_splits)} 个时间窗口")
+        if val_splits:
+            logger.info(f"    时间范围: {val_splits[0]['prediction_start']} ~ {val_splits[-1]['prediction_end']}")
+        
+        logger.info(f"  测试集: {len(test_splits)} 个时间窗口")
+        if test_splits:
+            logger.info(f"    时间范围: {test_splits[0]['prediction_start']} ~ {test_splits[-1]['prediction_end']}")
+        
+        return train_splits, val_splits, test_splits
+    
+    def _validate_time_order(self, 
+                            train_splits: List[Dict],
+                            val_splits: List[Dict],
+                            test_splits: List[Dict],
+                            gap_days: int) -> bool:
+        """
+        验证时间顺序是否正确（无未来信息泄露）
+        
+        参数:
+            train_splits: 训练时间分割点
+            val_splits: 验证时间分割点
+            test_splits: 测试时间分割点
+            gap_days: 要求的间隔天数
+        
+        返回:
+            是否通过验证
+        """
+        valid = True
+        
+        # 检查训练集和验证集之间的间隔
+        if train_splits and val_splits:
+            train_last = train_splits[-1]['prediction_end']
+            val_first = val_splits[0]['prediction_start']
+            actual_gap = (val_first - train_last).days
+            
+            if actual_gap < gap_days:
+                logger.warning(f"训练集和验证集之间的间隔({actual_gap}天)小于要求的间隔({gap_days}天)")
+                logger.warning(f"  训练集结束: {train_last}")
+                logger.warning(f"  验证集开始: {val_first}")
+                valid = False
+            else:
+                logger.info(f"训练集和验证集之间的间隔: {actual_gap} 天 ✓")
+        
+        # 检查验证集和测试集之间的间隔
+        if val_splits and test_splits:
+            val_last = val_splits[-1]['prediction_end']
+            test_first = test_splits[0]['prediction_start']
+            actual_gap = (test_first - val_last).days
+            
+            if actual_gap < gap_days:
+                logger.warning(f"验证集和测试集之间的间隔({actual_gap}天)小于要求的间隔({gap_days}天)")
+                logger.warning(f"  验证集结束: {val_last}")
+                logger.warning(f"  测试集开始: {test_first}")
+                valid = False
+            else:
+                logger.info(f"验证集和测试集之间的间隔: {actual_gap} 天 ✓")
+        
+        # 检查训练集时间是否都在验证集之前
+        if train_splits and val_splits:
+            train_max = max(s['prediction_end'] for s in train_splits)
+            val_min = min(s['prediction_start'] for s in val_splits)
+            
+            if train_max >= val_min:
+                logger.warning(f"时间顺序错误: 训练集存在数据晚于验证集!")
+                valid = False
+        
+        # 检查验证集时间是否都在测试集之前
+        if val_splits and test_splits:
+            val_max = max(s['prediction_end'] for s in val_splits)
+            test_min = min(s['prediction_start'] for s in test_splits)
+            
+            if val_max >= test_min:
+                logger.warning(f"时间顺序错误: 验证集存在数据晚于测试集!")
+                valid = False
+        
+        if valid:
+            logger.info("时间顺序验证通过 ✓")
+        else:
+            logger.warning("时间顺序验证存在问题 ✗")
+        
+        return valid
+    
+    def create_time_series_cv(self,
+                               time_splits: List[Dict],
+                               n_folds: int = None,
+                               gap_days: int = None) -> List[Tuple[List[Dict], List[Dict]]]:
+        """
+        创建时间序列交叉验证分割（滚动窗口方式）
+        
+        例如：
+        Fold 1: Train [1,2,3,4], Val [6] (gap=1)
+        Fold 2: Train [1,2,3,4,5], Val [7] (gap=1)
+        以此类推...
+        
+        参数:
+            time_splits: 时间分割点列表
+            n_folds: 折数
+            gap_days: 间隔天数
+        
+        返回:
+            交叉验证分割列表，每个元素为(训练分割点列表, 验证分割点列表)
+        """
+        if not time_splits:
+            return []
+        
+        if n_folds is None:
+            n_folds = config.TIME_SPLIT_PARAMS.get('n_cv_folds', 5)
+        if gap_days is None:
+            gap_days = config.TIME_SPLIT_PARAMS.get('gap_days', 1)
+        
+        # 按时间排序
+        sorted_splits = sorted(time_splits, key=lambda x: x['prediction_start'])
+        n_splits = len(sorted_splits)
+        
+        if n_splits < n_folds + gap_days + 1:
+            logger.warning(f"时间分割点数({n_splits})不足，无法进行{n_folds}折交叉验证")
+            logger.warning(f"需要至少 {n_folds + gap_days + 1} 个时间分割点")
+            return []
+        
+        cv_splits = []
+        
+        # 计算每折的验证集大小
+        val_size = max(1, n_splits // (n_folds + 1))
+        
+        for fold_idx in range(n_folds):
+            # 验证集起始索引
+            # 使用滚动窗口：训练集不断增加，验证集向后移动
+            val_start = (n_splits // (n_folds + 1)) * (fold_idx + 1)
+            val_end = val_start + val_size
+            
+            # 确保有间隔
+            train_end = val_start - gap_days
+            
+            if train_end < 1 or val_end > n_splits:
+                continue
+            
+            # 训练集：train_end之前的所有
+            train_fold = sorted_splits[:train_end]
+            
+            # 验证集：val_start到val_end
+            val_fold = sorted_splits[val_start:val_end]
+            
+            if not train_fold or not val_fold:
+                continue
+            
+            # 验证时间顺序
+            train_last = train_fold[-1]['prediction_end']
+            val_first = val_fold[0]['prediction_start']
+            actual_gap = (val_first - train_last).days
+            
+            if actual_gap < gap_days:
+                logger.warning(f"Fold {fold_idx + 1}: 间隔({actual_gap}天)不足，跳过")
+                continue
+            
+            cv_splits.append((train_fold, val_fold))
+            
+            logger.info(f"CV Fold {fold_idx + 1}:")
+            logger.info(f"  训练: {len(train_fold)} 个窗口 ({train_fold[0]['prediction_start'].date()} ~ {train_fold[-1]['prediction_end'].date()})")
+            logger.info(f"  验证: {len(val_fold)} 个窗口 ({val_fold[0]['prediction_start'].date()} ~ {val_fold[-1]['prediction_end'].date()})")
+            logger.info(f"  间隔: {actual_gap} 天")
+        
+        logger.info(f"时间序列交叉验证创建完成: {len(cv_splits)} 折")
+        
+        return cv_splits
+    
+    def check_data_leakage(self,
+                            train_behavior_df: pd.DataFrame,
+                            val_behavior_df: pd.DataFrame,
+                            test_behavior_df: pd.DataFrame = None,
+                            timestamp_column: str = 'timestamp') -> Dict:
+        """
+        检查行为数据是否存在泄露
+        
+        参数:
+            train_behavior_df: 训练集行为数据
+            val_behavior_df: 验证集行为数据
+            test_behavior_df: 测试集行为数据（可选）
+            timestamp_column: 时间戳列名
+        
+        返回:
+            泄露检查结果
+        """
+        results = {
+            'has_leakage': False,
+            'issues': [],
+            'details': {}
+        }
+        
+        # 确保时间列为datetime类型
+        for df_name, df in [
+            ('train', train_behavior_df),
+            ('val', val_behavior_df),
+            ('test', test_behavior_df)
+        ]:
+            if df is not None and not df.empty:
+                if df[timestamp_column].dtype != 'datetime64[ns]':
+                    results['issues'].append(f"{df_name} 时间列类型不正确")
+                    results['has_leakage'] = True
+        
+        if train_behavior_df.empty or val_behavior_df.empty:
+            results['message'] = "数据为空，无法检查"
+            return results
+        
+        # 检查训练集的最大时间
+        train_max = train_behavior_df[timestamp_column].max()
+        val_min = val_behavior_df[timestamp_column].min()
+        
+        results['details']['train_max_time'] = train_max
+        results['details']['val_min_time'] = val_min
+        
+        # 检查是否有验证集数据早于训练集
+        if val_min < train_max:
+            results['has_leakage'] = True
+            results['issues'].append(
+                f"验证集存在数据早于训练集! 训练集最大: {train_max}, 验证集最小: {val_min}"
+            )
+        
+        # 检查测试集
+        if test_behavior_df is not None and not test_behavior_df.empty:
+            test_min = test_behavior_df[timestamp_column].min()
+            val_max = val_behavior_df[timestamp_column].max()
+            
+            results['details']['val_max_time'] = val_max
+            results['details']['test_min_time'] = test_min
+            
+            if test_min < val_max:
+                results['has_leakage'] = True
+                results['issues'].append(
+                    f"测试集存在数据早于验证集! 验证集最大: {val_max}, 测试集最小: {test_min}"
+                )
+        
+        # 检查用户重叠（用户可以重叠，但时间不能重叠）
+        # 用户重叠是允许的，因为同一用户在不同时间点的行为是独立的
+        
+        if results['has_leakage']:
+            logger.warning(f"数据泄露检查发现问题: {results['issues']}")
+        else:
+            logger.info("数据泄露检查通过 ✓")
+        
+        return results

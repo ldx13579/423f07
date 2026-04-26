@@ -10,9 +10,25 @@ from .feature_engineering import (
     FeatureEngineer
 )
 
+# 增强特征
+from .enhanced_features import (
+    DecayConfig,
+    LearnableDecayWeighter,
+    EnhancedTimeWindowFeatures,
+    UserLifecycleFeatures,
+    TimeBasedDataSplitter
+)
+
 __all__ = [
+    # 基础特征
     'TimeWindowFeatures',
     'SequenceFeatures',
     'UserProfileFeatures',
-    'FeatureEngineer'
+    'FeatureEngineer',
+    # 增强特征
+    'DecayConfig',
+    'LearnableDecayWeighter',
+    'EnhancedTimeWindowFeatures',
+    'UserLifecycleFeatures',
+    'TimeBasedDataSplitter'
 ]
